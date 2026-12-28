@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Small, local natural-language helper for common terminal tasks."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+
+SKIP_DIRS = {".cache", ".git", ".venv", "node_modules", "__pycache__", "Trash"}
+FILE_TYPES = {
+    "video": {".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm", ".wmv", ".flv", ".mpeg", ".mpg", ".3gp"},
+    "image": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".svg", ".heic", ".raw"},
+    "audio": {".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a", ".opus", ".wma"},
+    "document": {".pdf", ".doc", ".docx", ".odt", ".rtf", ".txt", ".md", ".xls", ".xlsx", ".ppt", ".pptx"},
+    "archive": {".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar", ".deb"},
+}
+TYPE_WORDS = {
+    "video": r"videos?|vedios?|movies?",
+    "image": r"images?|photos?|pictures?",
+    "audio": r"audio|music|songs?",
+    "document": r"documents?|docs?",
+    "archive": r"archives?|compressed files?",
+}
+
+
+@dataclass
+class Network:
+    ssid: str
+    security: str
+    signal: int
+
+    @property
+    def open(self) -> bool:
+        return self.security in ("", "--")
+
+
+def split_nmcli_fields(line: str) -> list[str]:
+    fields, current = [], []
+    escaped = False
+    for char in line:
+        if escaped:
+            current.append(char)
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == ":":
+            fields.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    fields.append("".join(current))
+    return fields
+
+
+def find_files(request: str) -> None:
+    cleaned = re.sub(r"^(?:please\s+)?(?:show me|show|tell me|find|search for|locate|list|look for|where is|where are)\s+", "", request, flags=re.I)
+    lowered = cleaned.casefold()
+    kind = next((name for name, words in TYPE_WORDS.items() if re.search(rf"\b(?:{words})\b", lowered)), None)
+    folder_only = bool(re.search(r"\b(?:folders?|directories)\b", lowered)) and kind is None
+    extension_match = re.search(r"\.(?:[a-z0-9]{1,8})\b", lowered)
+    extension = extension_match.group(0) if extension_match else None
+
+    query = cleaned
+    if extension_match:
+        query = query[:extension_match.start()] + " " + query[extension_match.end():]
+    for words in TYPE_WORDS.values():
+        query = re.sub(rf"\b(?:{words})\b", " ", query, flags=re.I)
+    query = re.sub(r"\b(?:all|the|my|this|these|file|files|folder|folders|directory|directories|named|called|with|having|ending|in|extension|containing|contains|that|are|is|me|please|a|an|of)\b", " ", query, flags=re.I)
+    query = re.sub(r"\s+", " ", query).strip(" \t\"',.!?")
+    if not query and not kind and not extension and not folder_only:
+        query = input("What file or folder name should I look for? ").strip()
+    if not query and not kind and not extension and not folder_only:
+        print("Tell me a file or folder name to search for.")
+        return
+
+    root = Path.home()
+    matches: list[Path] = []
+    wanted = query.casefold()
+    allowed_extensions = FILE_TYPES.get(kind, set()) if kind else None
+    if extension:
+        allowed_extensions = {extension} if allowed_extensions is None else allowed_extensions & {extension}
+    for directory, children, files in os.walk(root, onerror=lambda _error: None):
+        children[:] = [name for name in children if name not in SKIP_DIRS]
+        base = Path(directory)
+        candidates = [] if allowed_extensions or kind else children
+        candidates += files
+        for name in candidates:
+            path = base / name
+            if wanted and wanted not in name.casefold():
+                continue
+            if folder_only and not path.is_dir():
+                continue
+            if allowed_extensions is not None and path.suffix.casefold() not in allowed_extensions:
+                continue
+            matches.append(path)
+    if not matches:
+        description = kind + " files" if kind else f"files matching {extension}" if extension else "folders" if folder_only else f"files or folders matching {query!r}"
+        if query and kind:
+            description = f"{kind} files matching {query!r}"
+        print(f"No {description} found under {root}.")
+        return
+    matches.sort(key=lambda path: str(path).casefold())
+    description = kind + " files" if kind else f"files ending in {extension}" if extension else "folders" if folder_only else "matches"
+    if query:
+        description += f" matching {query!r}"
+    print(f"Found {len(matches)} {description} under {root}:")
+    for path in matches[:200]:
+        print(f"  {'DIR ' if path.is_dir() else 'FILE'} {path}")
+    if len(matches) > 200:
+        print(f"  (showing first 200 of {len(matches)} results)")
+
+
+def scan_wifi() -> list[Network]:
+    if not shutil.which("nmcli"):
+        print("NetworkManager's nmcli was not found. This Wi-Fi helper needs NetworkManager.")
+        return []
+    try:
+        result = subprocess.run(
+            ["nmcli", "-t", "--escape", "yes", "-f", "SSID,SECURITY,SIGNAL", "device", "wifi", "list", "--rescan", "yes"],
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        detail = getattr(error, "stderr", "") or str(error)
+        print(f"Wi-Fi scan failed: {detail.strip()}")
+        return []
+
+    found: dict[str, Network] = {}
+    for line in result.stdout.splitlines():
+        fields = split_nmcli_fields(line)
+        if len(fields) != 3 or not fields[0].strip():
+            continue
+        try:
+            signal = int(fields[2])
+        except ValueError:
+            signal = 0
+        network = Network(fields[0].strip(), fields[1].strip(), signal)
+        if network.ssid not in found or signal > found[network.ssid].signal:
+            found[network.ssid] = network
+    return sorted(found.values(), key=lambda net: (-net.signal, net.ssid.casefold()))
+
+
+def connect_wifi() -> None:
+    print("Scanning for nearby Wi-Fi networks…")
+    networks = scan_wifi()
+    if not networks:
+        print("No visible Wi-Fi networks found.")
+        return
+
+    open_networks = [network for network in networks if network.open]
+    if open_networks:
+        network = open_networks[0]
+        print(f"Found open network {network.ssid!r} ({network.signal}% signal). Connecting…")
+        print("Open Wi-Fi is unencrypted; avoid sending private information over it.")
+        command = ["nmcli", "--wait", "30", "device", "wifi", "connect", network.ssid]
+    else:
+        print("No open network found. Choose a secured network:")
+        for index, network in enumerate(networks, 1):
+            print(f"  {index}. {network.ssid}  [{network.security or 'secured'}]  {network.signal}%")
+        while True:
+            answer = input("Network number (or q to cancel): ").strip()
+            if answer.lower() in {"q", "quit", "cancel"}:
+                print("Cancelled.")
+                return
+            if answer.isdigit() and 1 <= int(answer) <= len(networks):
+                network = networks[int(answer) - 1]
+                break
+            print("Enter one of the listed numbers, or q to cancel.")
+        print(f"Connecting to {network.ssid!r}. NetworkManager will prompt for its password if needed.")
+        command = ["nmcli", "--ask", "--wait", "30", "device", "wifi", "connect", network.ssid]
+
+    try:
+        subprocess.run(command, check=True)
+        print(f"Connected to {network.ssid!r}.")
+    except subprocess.CalledProcessError as error:
+        print(f"Connection failed (nmcli exit code {error.returncode}). Check the password or choose another network.")
+    except KeyboardInterrupt:
+        print("Connection cancelled.")
+
+
+def handle(request: str) -> bool:
+    text = request.strip()
+    lowered = text.casefold()
+    if not text:
+        return True
+    if lowered in {"quit", "exit", "q"}:
+        print("See you.")
+        return False
+    if lowered in {"help", "?"}:
+        print("File search: find ranjit image | show me all video files | find file with .mp4 | find folder projects")
+        print("Wi-Fi: connect to wifi   |   quit")
+        return True
+    if re.search(r"\b(find|search for|locate|list|show|tell me|where is|where are)\b", lowered) and (
+        re.search(r"\b(file|files|folder|folders|directory|directories)\b", lowered)
+        or any(re.search(rf"\b(?:{words})\b", lowered) for words in TYPE_WORDS.values())
+        or re.search(r"\.[a-z0-9]{1,8}\b", lowered)
+    ):
+        find_files(text)
+    elif re.search(r"\b(wi-?fi|wireless network|wireless)\b", lowered) and re.search(r"\b(connect|join|scan|list|show|find)\b", lowered):
+        connect_wifi()
+    else:
+        print("I can help find files and connect to Wi-Fi. Type 'help' for examples.")
+    return True
+
+
+def main() -> int:
+    print("Kali Assist  ·  local terminal helper")
+    print("Examples: 'find ranjit image', 'show me all video files', 'find file with .mp4', 'connect to wifi'.")
+    print("Type help for examples, or quit to exit.\n")
+    while True:
+        try:
+            if not handle(input("assist ❯ ")):
+                break
+        except (EOFError, KeyboardInterrupt):
+            print("\nSee you.")
+            break
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
